@@ -1,0 +1,6 @@
+{
+  "name": "Web GIS",
+  "description": "Hybrid Browser-Native Geospatial AI Workstation with WebGL2 spectral processing, interactive MapLibre/Deck.gl mapping, node-based DAG workflow studio, and model/scene resource manager.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

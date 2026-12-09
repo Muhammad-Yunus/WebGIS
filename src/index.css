@@ -1,0 +1,259 @@
+@import "tailwindcss";
+@import "maplibre-gl/dist/maplibre-gl.css";
+@import "@xyflow/react/dist/style.css";
+
+@custom-variant dark (&:where(.dark, .dark *));
+
+:root {
+  --bg-base: #F4F4F6;
+  --bg-surface: #FFFFFF;
+  --bg-elevated: #EAEAEF;
+  --bg-elevated-hover: #E0E0E7;
+  --border-subtle: #E2E2E8;
+  --border-strong: #C9C9D2;
+  --text-primary: #0B0B0C;
+  --text-muted: #75757C;
+  --accent-primary: #D4FC34;
+  --accent-primary-hover: #C2EB22;
+  --accent-primary-fg: #0B0B0C;
+  --accent-focus: #84CC16;
+  --accent-focus-text: #4D7C0F;
+  --accent-focus-soft: rgba(212, 252, 52, 0.22);
+  --contrast-white: #0B0B0C;
+  --contrast-white-fg: #FFFFFF;
+  --grid-line: #E2E2E8;
+  --thumb-fill: #FFFFFF;
+}
+
+.dark {
+  --bg-base: #0B0B0C;
+  --bg-surface: #131316;
+  --bg-elevated: #1A1A1E;
+  --bg-elevated-hover: #222227;
+  --border-subtle: #222227;
+  --border-strong: #32323A;
+  --text-primary: #FFFFFF;
+  --text-muted: #75757C;
+  --accent-primary: #D4FC34;
+  --accent-primary-hover: #C2EB22;
+  --accent-primary-fg: #0B0B0C;
+  --accent-focus: #D4FC34;
+  --accent-focus-text: #D4FC34;
+  --accent-focus-soft: rgba(212, 252, 52, 0.14);
+  --contrast-white: #FFFFFF;
+  --contrast-white-fg: #0B0B0C;
+  --grid-line: #18181D;
+  --thumb-fill: #FFFFFF;
+}
+
+@theme inline {
+  --font-sans: "Plus Jakarta Sans", system-ui, -apple-system, BlinkMacSystemFont, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+  --color-bg-base: var(--bg-base);
+  --color-bg-surface: var(--bg-surface);
+  --color-bg-elevated: var(--bg-elevated);
+  --color-bg-elevated-hover: var(--bg-elevated-hover);
+  --color-border-subtle: var(--border-subtle);
+  --color-border-strong: var(--border-strong);
+  --color-text-primary: var(--text-primary);
+  --color-text-muted: var(--text-muted);
+  --color-accent-primary: var(--accent-primary);
+  --color-accent-primary-hover: var(--accent-primary-hover);
+  --color-accent-primary-fg: var(--accent-primary-fg);
+  --color-accent-focus: var(--accent-focus);
+  --color-accent-focus-text: var(--accent-focus-text);
+  --color-contrast-white: var(--contrast-white);
+  --color-contrast-white-fg: var(--contrast-white-fg);
+}
+
+@layer base {
+  html,
+  body,
+  #root {
+    height: 100%;
+    width: 100%;
+    margin: 0;
+    padding: 0;
+    background-color: var(--bg-base);
+    color: var(--text-primary);
+    font-family: var(--font-sans);
+    letter-spacing: 0.005em;
+  }
+
+  /* Precision dual-theme scrollbars */
+  * {
+    scrollbar-width: thin;
+    scrollbar-color: var(--border-subtle) transparent;
+  }
+  *::-webkit-scrollbar {
+    width: 6px;
+    height: 6px;
+  }
+  *::-webkit-scrollbar-track {
+    background: transparent;
+  }
+  *::-webkit-scrollbar-thumb {
+    background-color: var(--border-subtle);
+    border-radius: 3px;
+  }
+  *::-webkit-scrollbar-thumb:hover {
+    background-color: var(--border-strong);
+  }
+}
+
+/* Precision CAD range slider */
+input[type="range"].gis-slider {
+  -webkit-appearance: none;
+  appearance: none;
+  height: 16px;
+  margin: 0;
+  padding: 0;
+  background: transparent;
+  outline: none;
+  cursor: pointer;
+}
+input[type="range"].gis-slider::-webkit-slider-runnable-track {
+  height: 4px;
+  border-radius: 9999px;
+  background: linear-gradient(
+    to right,
+    var(--accent-focus) 0%,
+    var(--accent-focus) var(--slider-progress, 0%),
+    var(--border-strong) var(--slider-progress, 0%),
+    var(--border-strong) 100%
+  );
+}
+input[type="range"].gis-slider::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 12px;
+  height: 12px;
+  margin-top: -4px;
+  border-radius: 9999px;
+  background: var(--thumb-fill);
+  border: 2px solid var(--accent-focus);
+  cursor: pointer;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.25);
+  transition: transform 120ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+input[type="range"].gis-slider::-webkit-slider-thumb:hover {
+  transform: scale(1.18);
+}
+input[type="range"].gis-slider::-moz-range-track {
+  height: 4px;
+  border-radius: 9999px;
+  background: linear-gradient(
+    to right,
+    var(--accent-focus) 0%,
+    var(--accent-focus) var(--slider-progress, 0%),
+    var(--border-strong) var(--slider-progress, 0%),
+    var(--border-strong) 100%
+  );
+}
+input[type="range"].gis-slider::-moz-range-thumb {
+  width: 12px;
+  height: 12px;
+  border-radius: 9999px;
+  background: var(--thumb-fill);
+  border: 2px solid var(--accent-focus);
+  cursor: pointer;
+}
+
+/* Dual-thumb range slider pointer layering */
+input[type="range"].gis-dual-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  pointer-events: none;
+  background: transparent;
+  margin: 0;
+  padding: 0;
+  height: 20px;
+}
+input[type="range"].gis-dual-thumb::-webkit-slider-runnable-track {
+  height: 4px;
+  background: transparent;
+}
+input[type="range"].gis-dual-thumb::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  pointer-events: auto;
+  width: 14px;
+  height: 14px;
+  margin-top: -5px;
+  border-radius: 9999px;
+  background: var(--thumb-fill);
+  border: 2px solid var(--accent-focus);
+  cursor: ew-resize;
+  box-shadow: 0 0 0 2px var(--bg-surface), 0 1px 2px rgba(0, 0, 0, 0.25);
+  transition: transform 120ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+input[type="range"].gis-dual-thumb::-webkit-slider-thumb:hover {
+  transform: scale(1.18);
+}
+input[type="range"].gis-dual-thumb::-moz-range-track {
+  height: 4px;
+  background: transparent;
+}
+input[type="range"].gis-dual-thumb::-moz-range-thumb {
+  pointer-events: auto;
+  width: 14px;
+  height: 14px;
+  border-radius: 9999px;
+  background: var(--thumb-fill);
+  border: 2px solid var(--accent-focus);
+  cursor: ew-resize;
+  box-shadow: 0 0 0 2px var(--bg-surface);
+}
+
+/* React Flow dual-theme workstation integration */
+.react-flow__node {
+  cursor: grab;
+}
+.react-flow__node:active {
+  cursor: grabbing;
+}
+.react-flow__attribution {
+  display: none !important;
+}
+.react-flow__controls {
+  background: var(--bg-surface) !important;
+  border: 1px solid var(--border-subtle) !important;
+  border-radius: 6px !important;
+  overflow: hidden;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.08) !important;
+}
+.react-flow__controls-button {
+  background: var(--bg-surface) !important;
+  border-bottom: 1px solid var(--border-subtle) !important;
+  fill: var(--text-muted) !important;
+  color: var(--text-muted) !important;
+  width: 28px !important;
+  height: 28px !important;
+}
+.react-flow__controls-button:hover {
+  background: var(--bg-elevated) !important;
+  fill: var(--text-primary) !important;
+  color: var(--text-primary) !important;
+}
+.react-flow__edge-path {
+  transition: stroke 160ms ease, stroke-width 160ms ease;
+}
+.react-flow__connection-path {
+  stroke-width: 2;
+  stroke-dasharray: 5 4;
+}
+
+/* MapLibre clean overrides */
+.maplibregl-ctrl-attrib {
+  display: none !important;
+}
+.maplibregl-canvas:focus {
+  outline: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    transition-duration: 0.01ms !important;
+  }
+}
