@@ -99,7 +99,7 @@ export const NODE_LIBRARY_TEMPLATES: NodeTemplate[] = [
     executor: 'WebGL',
     inputType: 'image_tensor',
     outputType: 'vector_geojson',
-    defaultParams: { model: 'ndwi-ndvi-mask', maskThreshold: 0.5 },
+    defaultParams: { model: 'ndwi-ndvi-mask', maskThreshold: 0.24 },
   },
   {
     kind: 'nms_post',

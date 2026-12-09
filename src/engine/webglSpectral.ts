@@ -219,10 +219,42 @@ function renderSpectralCPU(
       const norm = Math.max(0, Math.min(1, (nir / (r + 0.04) - 0.3) / 2.2));
       [cr, cg, cb] = mix3([36, 18, 80], [245, 229, 46], norm);
     } else if (mode === 'clahe') {
-      const f = 1 + gain * 0.32;
-      cr = Math.max(0, Math.min(255, ((r - 0.5) * f + 0.5) * 255));
-      cg = Math.max(0, Math.min(255, ((g - 0.5) * f + 0.5) * 255));
-      cb = Math.max(0, Math.min(255, ((b - 0.5) * f + 0.5) * 255));
+      // Local 3x3 neighborhood adaptive unsharp/contrast stretch matching GLSL shader
+      const px = (i / 4) % w;
+      const py = Math.floor(i / 4 / w);
+      const rad = 3;
+      let br = 0;
+      let bg = 0;
+      let bb = 0;
+      let cnt = 0;
+      for (const [dx, dy] of [
+        [-rad, -rad],
+        [0, -rad],
+        [rad, -rad],
+        [-rad, 0],
+        [rad, 0],
+        [-rad, rad],
+        [0, rad],
+        [rad, rad],
+      ]) {
+        const sx = Math.max(0, Math.min(w - 1, px + dx));
+        const sy = Math.max(0, Math.min(h - 1, py + dy));
+        const si = (sy * w + sx) * 4;
+        br += rgbData[si] / 255;
+        bg += rgbData[si + 1] / 255;
+        bb += rgbData[si + 2] / 255;
+        cnt++;
+      }
+      br /= cnt;
+      bg /= cnt;
+      bb /= cnt;
+      const gClahe = Math.max(0, Math.min(2.2, clipLimit * 0.42));
+      const dr = (r - br) * (1 + gClahe);
+      const dg = (g - bg) * (1 + gClahe);
+      const db = (b - bb) * (1 + gClahe);
+      cr = Math.max(0, Math.min(255, ((r - 0.06) * (1 + gClahe * 0.14) + 0.04 + dr * 0.55) * 255));
+      cg = Math.max(0, Math.min(255, ((g - 0.06) * (1 + gClahe * 0.14) + 0.04 + dg * 0.55) * 255));
+      cb = Math.max(0, Math.min(255, ((b - 0.06) * (1 + gClahe * 0.14) + 0.04 + db * 0.55) * 255));
     } else if (mode === 'band_r') {
       cr = r * 255; cg = r * 64; cb = r * 56;
     } else if (mode === 'band_g') {
@@ -304,12 +336,12 @@ export function isWebGL2Active(): boolean {
   return ensureWebGL2();
 }
 
-export function renderSpectralLayer(
+export function renderSpectralCanvas(
   rgbCanvas: HTMLCanvasElement,
   nirCanvas: HTMLCanvasElement,
   mode: SpectralMode,
   clipLimit = 2.0
-): { dataUrl: string; usedWebGL2: boolean; elapsedMs: number } {
+): { canvas: HTMLCanvasElement; dataUrl: string; usedWebGL2: boolean; elapsedMs: number } {
   const t0 = performance.now();
   const w = rgbCanvas.width;
   const h = rgbCanvas.height;
@@ -352,9 +384,15 @@ export function renderSpectralLayer(
       gl.drawArrays(gl.TRIANGLES, 0, 6);
       const dataUrl = sharedGlCanvas.toDataURL('image/png');
 
+      // Copy GPU framebuffer into an isolated canvas so subsequent WebGL calls don't overwrite downstream tensors
+      const outCanvas = document.createElement('canvas');
+      outCanvas.width = w;
+      outCanvas.height = h;
+      outCanvas.getContext('2d')?.drawImage(sharedGlCanvas, 0, 0);
+
       gl.deleteTexture(texRgb);
       gl.deleteTexture(texNir);
-      return { dataUrl, usedWebGL2: true, elapsedMs: +(performance.now() - t0).toFixed(1) };
+      return { canvas: outCanvas, dataUrl, usedWebGL2: true, elapsedMs: +(performance.now() - t0).toFixed(1) };
     } catch {
       webglUnavailable = true;
     }
@@ -362,8 +400,19 @@ export function renderSpectralLayer(
 
   const fallback = renderSpectralCPU(rgbCanvas, nirCanvas, mode, clipLimit);
   return {
+    canvas: fallback,
     dataUrl: fallback.toDataURL('image/png'),
     usedWebGL2: false,
     elapsedMs: +(performance.now() - t0).toFixed(1),
   };
+}
+
+export function renderSpectralLayer(
+  rgbCanvas: HTMLCanvasElement,
+  nirCanvas: HTMLCanvasElement,
+  mode: SpectralMode,
+  clipLimit = 2.0
+): { dataUrl: string; usedWebGL2: boolean; elapsedMs: number } {
+  const { dataUrl, usedWebGL2, elapsedMs } = renderSpectralCanvas(rgbCanvas, nirCanvas, mode, clipLimit);
+  return { dataUrl, usedWebGL2, elapsedMs };
 }

@@ -372,9 +372,27 @@ export const GisCustomNode: React.FC<NodeProps<GisFlowNode>> = ({ id, data, sele
 
         {data.kind === 'sam2_seg' && (
           <div className="space-y-2">
+            <div className="flex items-center justify-between text-text-muted">
+              <span>NDVI/NDWI Thresh</span>
+              <span className="font-mono tabular-nums font-semibold text-text-primary">
+                {Number(data.params.maskThreshold ?? 0.24).toFixed(2)}
+              </span>
+            </div>
+            <input
+              type="range"
+              min={0.08}
+              max={0.65}
+              step={0.02}
+              value={Number(data.params.maskThreshold ?? 0.24)}
+              onChange={(e) => updateNodeParam(id, 'maskThreshold', Number(e.target.value))}
+              style={{
+                '--slider-progress': `${((Number(data.params.maskThreshold ?? 0.24) - 0.08) / 0.57) * 100}%`,
+              } as React.CSSProperties}
+              className="nodrag nopan gis-slider w-full"
+            />
             <div className="flex items-center justify-between">
               <span className="text-[10px] font-mono text-text-muted">
-                {String(data.params.model ?? 'ndwi-ndvi-mask')}
+                {data.executionMs ? `${data.executionMs} ms` : String(data.params.model ?? 'ndwi-ndvi-mask')}
               </span>
               <span className={`px-1.5 py-0.5 rounded border text-[10px] font-mono ${executorStyle}`}>
                 {data.executor}

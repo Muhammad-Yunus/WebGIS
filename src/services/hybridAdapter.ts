@@ -4,14 +4,15 @@ import { apiFetch, apiJson, getAuthToken } from '../api/client';
 import {
   clearSceneRasterCache,
   detectSpectralAnomaliesInRaster,
-  getLoadedSpectralUrl,
   loadSceneRaster,
+  segmentSpectralRegionsInRaster,
+  type LoadedSceneRaster,
 } from '../engine/realRasterEngine';
-import { parseFormulaToMode } from '../engine/webglSpectral';
+import { parseFormulaToMode, renderSpectralCanvas, type SpectralMode } from '../engine/webglSpectral';
 import { useConnectionStore } from '../stores/useConnectionStore';
 import { useMapStore } from '../stores/useMapStore';
 import { useResourceStore } from '../stores/useResourceStore';
-import { useWorkflowStore, type GisFlowNode } from '../stores/useWorkflowStore';
+import { useWorkflowStore, type GisFlowEdge, type GisFlowNode } from '../stores/useWorkflowStore';
 import type {
   ChunkUploadSession,
   DetectionFeature,
@@ -630,8 +631,269 @@ export async function fetchRealOsmVectorsForScene(scene: SceneAsset): Promise<De
   return mapped;
 }
 
+interface DagNodeArtifact {
+  scene: SceneAsset;
+  raster: LoadedSceneRaster;
+  rgbCanvas: HTMLCanvasElement;
+  nirCanvas: HTMLCanvasElement;
+  rois: RoiPolygon[];
+  epsg: string;
+  features: DetectionFeature[];
+}
+
+function computePolygonIoU(polyA: GeoJSON.Polygon, polyB: GeoJSON.Polygon): number {
+  try {
+    const a = turf.polygon(polyA.coordinates);
+    const b = turf.polygon(polyB.coordinates);
+    const inter = turf.intersect(turf.featureCollection([a, b]));
+    if (!inter) return 0;
+    const interArea = turf.area(inter);
+    if (interArea <= 0) return 0;
+    const unionArea = turf.area(a) + turf.area(b) - interArea;
+    return unionArea > 0 ? interArea / unionArea : 0;
+  } catch {
+    return 0;
+  }
+}
+
+function projectCoordWgs84AndBack(lng: number, lat: number, epsg: string): [number, number] {
+  if (epsg === 'EPSG:3857') {
+    const R = 6378137.0;
+    const clampedLat = Math.max(-85.051129, Math.min(85.051129, lat));
+    const mx = ((lng * Math.PI) / 180) * R;
+    const my = Math.log(Math.tan(Math.PI / 4 + ((clampedLat * Math.PI) / 180) / 2)) * R;
+    // Snap through meter-precision Web Mercator grid & invert back to WGS84 for RFC 7946 GeoJSON
+    const snappedX = Math.round(mx * 100) / 100;
+    const snappedY = Math.round(my * 100) / 100;
+    const outLng = ((snappedX / R) * 180) / Math.PI;
+    const outLat = ((2 * Math.atan(Math.exp(snappedY / R)) - Math.PI / 2) * 180) / Math.PI;
+    return [+outLng.toFixed(6), +outLat.toFixed(6)];
+  }
+  return [+lng.toFixed(6), +lat.toFixed(6)];
+}
+
+function topologicalSortDag(nodes: GisFlowNode[], edges: GisFlowEdge[]): GisFlowNode[] {
+  const inDegree = new Map<string, number>();
+  const adj = new Map<string, string[]>();
+  nodes.forEach((n) => {
+    inDegree.set(n.id, 0);
+    adj.set(n.id, []);
+  });
+  edges.forEach((e) => {
+    if (!inDegree.has(e.source) || !inDegree.has(e.target)) return;
+    adj.get(e.source)?.push(e.target);
+    inDegree.set(e.target, (inDegree.get(e.target) ?? 0) + 1);
+  });
+
+  const queue: string[] = [];
+  inDegree.forEach((deg, id) => {
+    if (deg === 0) queue.push(id);
+  });
+  const ordered: GisFlowNode[] = [];
+  while (queue.length > 0) {
+    const id = queue.shift()!;
+    const node = nodes.find((n) => n.id === id);
+    if (node) ordered.push(node);
+    for (const nxt of adj.get(id) ?? []) {
+      const nextDeg = (inDegree.get(nxt) ?? 1) - 1;
+      inDegree.set(nxt, nextDeg);
+      if (nextDeg === 0) queue.push(nxt);
+    }
+  }
+  return ordered;
+}
+
+async function runDagGraph(params: {
+  pipelineId: string;
+  pipelineName: string;
+  nodes: GisFlowNode[];
+  edges: GisFlowEdge[];
+  scene: SceneAsset;
+  activeRois: RoiPolygon[];
+  updateStudioUi: boolean;
+  onStepProgress?: (pct: number, text: string) => void;
+}): Promise<{ features: DetectionFeature[]; totalMs: number; pushedToMap: boolean; persistedToDb: boolean }> {
+  const { pipelineName, nodes, edges, scene, activeRois, updateStudioUi, onStepProgress } = params;
+  const map = useMapStore.getState();
+
+  const ordered = topologicalSortDag(nodes, edges);
+  if (ordered.length !== nodes.length) {
+    throw new Error('Workflow DAG contains a cycle or invalid connection.');
+  }
+
+  const tStart = performance.now();
+  const baseRaster = await loadSceneRaster(scene);
+  const nodeOutputs = new Map<string, DagNodeArtifact>();
+
+  let finalFeatures: DetectionFeature[] = [];
+  let pushedToMap = false;
+  let persistedToDb = false;
+
+  for (let i = 0; i < ordered.length; i++) {
+    const node = ordered[i];
+    const stepT0 = performance.now();
+    const pct = Math.min(94, Math.max(12, Math.round(((i + 1) / Math.max(1, ordered.length)) * 88)));
+    onStepProgress?.(pct, `Step ${i + 1}/${ordered.length} · ${node.data.label}`);
+
+    if (updateStudioUi) {
+      useWorkflowStore.getState().setNodeStatus(node.id, 'running');
+      useWorkflowStore.getState().setEdgesAnimated(true, node.id);
+      useWorkflowStore.getState().setExecutionState(true, `Step ${i + 1}/${ordered.length} · ${node.data.label}`);
+    }
+
+    // Gather incoming edge artifacts from upstream DAG parents
+    const incomingEdges = edges.filter((e) => e.target === node.id);
+    const parentArtifacts = incomingEdges
+      .map((e) => nodeOutputs.get(e.source))
+      .filter((a): a is DagNodeArtifact => Boolean(a));
+
+    const primaryParent = parentArtifacts[0];
+    const upstreamRaster = primaryParent?.raster ?? baseRaster;
+    const upstreamRgb = primaryParent?.rgbCanvas ?? upstreamRaster.rgbCanvas;
+    const upstreamNir = primaryParent?.nirCanvas ?? upstreamRaster.nirCanvas;
+    const upstreamRois = primaryParent?.rois ?? activeRois;
+    const upstreamEpsg = primaryParent?.epsg ?? 'EPSG:4326';
+    const upstreamFeatures = parentArtifacts.flatMap((a) => a.features);
+
+    let outArtifact: DagNodeArtifact = {
+      scene,
+      raster: upstreamRaster,
+      rgbCanvas: upstreamRgb,
+      nirCanvas: upstreamNir,
+      rois: upstreamRois,
+      epsg: upstreamEpsg,
+      features: upstreamFeatures,
+    };
+
+    if (node.data.kind === 'scene_ingest') {
+      const loaded = await loadSceneRaster(scene);
+      map.setActiveSceneId(scene.id);
+      outArtifact = {
+        ...outArtifact,
+        raster: loaded,
+        rgbCanvas: loaded.rgbCanvas,
+        nirCanvas: loaded.nirCanvas,
+      };
+    } else if (node.data.kind === 'aoi_clip') {
+      const paramRoiId = String(node.data.params.roiId || '');
+      const matched = paramRoiId ? activeRois.filter((r) => r.id === paramRoiId) : activeRois;
+      const targetRois = matched.length > 0 ? matched : activeRois;
+      const epsg = String(node.data.params.epsg || 'EPSG:4326');
+      outArtifact = { ...outArtifact, rois: targetRois, epsg };
+    } else if (node.data.kind === 'clahe_enhance') {
+      const clip = Number(node.data.params.clipLimit ?? 2.0);
+      const enhanced = renderSpectralCanvas(upstreamRgb, upstreamNir, 'clahe', clip);
+      upstreamRaster.spectralCache.set(`clahe:${clip.toFixed(1)}`, enhanced.dataUrl);
+      map.setClaheClipLimit(clip);
+      outArtifact = { ...outArtifact, rgbCanvas: enhanced.canvas };
+    } else if (node.data.kind === 'band_split') {
+      const band = String(node.data.params.band ?? 'B8 (NIR)');
+      const mode: SpectralMode = band.includes('B4')
+        ? 'band_r'
+        : band.includes('B3')
+          ? 'band_g'
+          : band.includes('B2')
+            ? 'band_b'
+            : 'band_nir';
+      const split = renderSpectralCanvas(upstreamRgb, upstreamNir, mode, 2.0);
+      upstreamRaster.spectralCache.set(`${mode}:2.0`, split.dataUrl);
+      outArtifact = { ...outArtifact, rgbCanvas: split.canvas };
+    } else if (node.data.kind === 'ndvi_calc') {
+      const formula = String(node.data.params.formula ?? '(B8-B4)/(B8+B4)');
+      const mode = parseFormulaToMode(formula);
+      const spectral = renderSpectralCanvas(upstreamRgb, upstreamNir, mode, 2.0);
+      upstreamRaster.spectralCache.set(`${mode}:2.0`, spectral.dataUrl);
+      map.setSpectralFormula(formula);
+    } else if (node.data.kind === 'yolov11_obb') {
+      const tileSize = Number(node.data.params.tileSize ?? 640);
+      const overlapPct = Number(node.data.params.overlap ?? 20);
+      const detected = detectSpectralAnomaliesInRaster(scene, upstreamRaster, upstreamRois, 0.52, {
+        overrideRgbCanvas: upstreamRgb,
+        overrideNirCanvas: upstreamNir,
+        tileSize,
+        overlapPct,
+      });
+      outArtifact = { ...outArtifact, features: detected };
+      finalFeatures = detected;
+    } else if (node.data.kind === 'sam2_seg') {
+      const thresh = Number(node.data.params.maskThreshold ?? 0.24);
+      const seg = segmentSpectralRegionsInRaster(scene, upstreamRaster, upstreamRois, thresh, upstreamRgb);
+      upstreamRaster.samMaskUrl = seg.maskUrl;
+      outArtifact = { ...outArtifact, features: seg.features };
+      finalFeatures = seg.features;
+    } else if (node.data.kind === 'nms_post') {
+      const iouThreshold = Math.max(0.05, Math.min(0.95, Number(node.data.params.iou ?? 0.45)));
+      const kept: DetectionFeature[] = [];
+      for (const f of [...upstreamFeatures].sort((a, b) => b.confidence - a.confidence)) {
+        const suppressed = kept.some((k) => computePolygonIoU(k.geometry, f.geometry) >= iouThreshold);
+        if (!suppressed) kept.push(f);
+      }
+      outArtifact = { ...outArtifact, features: kept };
+      finalFeatures = kept;
+    } else if (node.data.kind === 'affine_proj') {
+      const outputCrs = String(node.data.params.outputCrs || 'EPSG:4326');
+      const reprojected = upstreamFeatures.map((f) => {
+        const ring = f.geometry.coordinates[0].map(([lng, lat]) =>
+          projectCoordWgs84AndBack(lng, lat, outputCrs)
+        );
+        const poly: GeoJSON.Polygon = { type: 'Polygon', coordinates: [ring] };
+        const cent = turf.centroid(turf.polygon(poly.coordinates)).geometry.coordinates;
+        return {
+          ...f,
+          geometry: poly,
+          centroid: [+cent[0].toFixed(6), +cent[1].toFixed(6)] as [number, number],
+          areaSqm: Math.max(4, Math.round(turf.area(turf.polygon(poly.coordinates)))),
+        };
+      });
+      outArtifact = { ...outArtifact, epsg: outputCrs, features: reprojected };
+      finalFeatures = reprojected;
+    } else if (node.data.kind === 'conf_area_filter') {
+      const minConf = Number(node.data.params.minConf ?? 0.65);
+      const minArea = Number(node.data.params.minArea ?? 10);
+      map.setConfidenceThreshold(minConf);
+      map.setAreaRange(minArea, map.areaMaxSqm);
+      const filtered = upstreamFeatures.filter((f) => f.confidence >= minConf && f.areaSqm >= minArea);
+      outArtifact = { ...outArtifact, features: filtered };
+      finalFeatures = filtered;
+    } else if (node.data.kind === 'visual_render') {
+      pushedToMap = true;
+      finalFeatures = upstreamFeatures;
+      map.mergeDetectionsForScene(scene.id, 'webgl-spectral', upstreamFeatures);
+      map.upsertPipelineLayer({
+        id: 'layer-ai-detections',
+        name: String(node.data.params.layerName || 'Vector & Detection Overlay'),
+        type: 'vector-detections',
+        visible: true,
+        opacity: 88,
+        description: `Executed from "${pipelineName}"`,
+        sourceNodeId: node.id,
+      });
+    } else if (node.data.kind === 'postgis_sink') {
+      persistedToDb = true;
+      finalFeatures = upstreamFeatures;
+      await apiJson('/api/detections/batch', {
+        method: 'POST',
+        body: JSON.stringify({ sceneId: scene.id, source: 'webgl-spectral', features: upstreamFeatures }),
+      });
+    }
+
+    nodeOutputs.set(node.id, outArtifact);
+    const elapsed = Math.max(1, Math.round(performance.now() - stepT0));
+    if (updateStudioUi) {
+      useWorkflowStore.getState().setNodeStatus(node.id, 'completed', elapsed);
+    }
+  }
+
+  return {
+    features: finalFeatures,
+    totalMs: Math.round(performance.now() - tStart),
+    pushedToMap,
+    persistedToDb,
+  };
+}
+
 /**
- * Run real spectral & spatial pipeline on the active ROI in Interactive Map
+ * Run the selected DAG pipeline on the active ROI in Interactive Map
  */
 export async function runPipelineOnActiveRoi(pipelineId: string): Promise<void> {
   const mapStore = useMapStore.getState();
@@ -652,35 +914,42 @@ export async function runPipelineOnActiveRoi(pipelineId: string): Promise<void> 
 
   const pipeline = wfStore.pipelines.find((p) => p.id === pipelineId) ?? wfStore.pipelines[0];
   connStore.setExecutorStatus('running');
-  mapStore.setMapPipelineState(true, 18, 'Decoding GeoTIFF bands & WebGL2 shaders...');
+  mapStore.setMapPipelineState(true, 10, `Executing "${pipeline?.name ?? 'Pipeline'}" on ROI...`);
 
-  const raster = await loadSceneRaster(scene);
+  try {
+    const result = await runDagGraph({
+      pipelineId: pipeline?.id ?? 'tpl-spectral-osm-v1',
+      pipelineName: pipeline?.name ?? 'Spectral & Vector Analysis',
+      nodes: (pipeline?.nodes ?? wfStore.nodes) as GisFlowNode[],
+      edges: (pipeline?.edges ?? wfStore.edges) as GisFlowEdge[],
+      scene,
+      activeRois,
+      updateStudioUi: pipeline?.id === wfStore.activePipelineId,
+      onStepProgress: (pct, text) => mapStore.setMapPipelineState(true, pct, text),
+    });
 
-  const ndviNode = pipeline?.nodes.find((n) => n.data.kind === 'ndvi_calc');
-  const formula = typeof ndviNode?.data.params.formula === 'string' ? ndviNode.data.params.formula : mapStore.spectralFormula;
-  const spectralMode = parseFormulaToMode(formula);
+    if (!result.persistedToDb) {
+      await apiJson('/api/detections/batch', {
+        method: 'POST',
+        body: JSON.stringify({ sceneId: scene.id, source: 'webgl-spectral', features: result.features }),
+      });
+    }
+    if (!result.pushedToMap) {
+      mapStore.mergeDetectionsForScene(scene.id, 'webgl-spectral', result.features);
+    }
 
-  mapStore.setMapPipelineState(true, 45, `Executing GLSL ${spectralMode.toUpperCase()} shader...`);
-  getLoadedSpectralUrl(raster, spectralMode, mapStore.claheClipLimit);
-
-  mapStore.setMapPipelineState(true, 74, 'Detecting spectral anomalies inside ROI...');
-  const detected = detectSpectralAnomaliesInRaster(scene, raster, activeRois, mapStore.confidenceThreshold);
-
-  mapStore.setMapPipelineState(true, 92, 'Persisting features to PostgreSQL...');
-  await apiJson('/api/detections/batch', {
-    method: 'POST',
-    body: JSON.stringify({ sceneId: scene.id, source: 'webgl-spectral', features: detected }),
-  });
-
-  mapStore.mergeDetectionsForScene(scene.id, 'webgl-spectral', detected);
-  mapStore.setSpectralFormula(formula);
-  mapStore.setMapPipelineState(false, 100, '');
-  connStore.setExecutorStatus('ready');
-  await loadWorkspaceFromServer();
-  connStore.showToast(
-    `Detected ${detected.length} real spectral features inside ${activeRois[0].name}.`,
-    'success'
-  );
+    mapStore.setMapPipelineState(false, 100, '');
+    connStore.setExecutorStatus('ready');
+    await loadWorkspaceFromServer();
+    connStore.showToast(
+      `Detected ${result.features.length} features inside ${activeRois[0].name} (${result.totalMs} ms).`,
+      'success'
+    );
+  } catch (err) {
+    mapStore.setMapPipelineState(false, 0, '');
+    connStore.setExecutorStatus('ready');
+    connStore.showToast(err instanceof Error ? err.message : 'Pipeline execution failed.', 'error');
+  }
 }
 
 /**
@@ -707,133 +976,55 @@ export async function executeWorkflowDag(): Promise<void> {
     return;
   }
 
-  // Kahn topological sort
-  const inDegree = new Map<string, number>();
-  const adj = new Map<string, string[]>();
-  nodes.forEach((n) => {
-    inDegree.set(n.id, 0);
-    adj.set(n.id, []);
-  });
-  edges.forEach((e) => {
-    adj.get(e.source)?.push(e.target);
-    inDegree.set(e.target, (inDegree.get(e.target) ?? 0) + 1);
-  });
-
-  const queue: string[] = [];
-  inDegree.forEach((deg, id) => {
-    if (deg === 0) queue.push(id);
-  });
-  const ordered: GisFlowNode[] = [];
-  while (queue.length > 0) {
-    const id = queue.shift()!;
-    const node = nodes.find((n) => n.id === id);
-    if (node) ordered.push(node);
-    for (const nxt of adj.get(id) ?? []) {
-      const nextDeg = (inDegree.get(nxt) ?? 1) - 1;
-      inDegree.set(nxt, nextDeg);
-      if (nextDeg === 0) queue.push(nxt);
-    }
-  }
-
   wf.resetAllNodeStatuses();
-  wf.setExecutionState(true, `Executing ${ordered.length} nodes...`);
+  wf.setExecutionState(true, `Executing ${nodes.length} nodes...`);
   conn.setExecutorStatus('running');
-  const tStart = performance.now();
 
-  let raster = await loadSceneRaster(scene);
-  const sceneRois = map.rois.filter((r) => r.sceneId === scene.id && r.visible);
-  let workingFeatures: DetectionFeature[] = [];
-  let pushedToMap = false;
+  try {
+    const sceneRois = map.rois.filter((r) => r.sceneId === scene.id && r.visible);
+    const result = await runDagGraph({
+      pipelineId: wf.activePipelineId,
+      pipelineName: wf.pipelineName,
+      nodes,
+      edges,
+      scene,
+      activeRois: sceneRois,
+      updateStudioUi: true,
+    });
 
-  for (let i = 0; i < ordered.length; i++) {
-    const node = ordered[i];
-    const stepT0 = performance.now();
-    useWorkflowStore.getState().setNodeStatus(node.id, 'running');
-    useWorkflowStore.getState().setEdgesAnimated(true, node.id);
-    useWorkflowStore.getState().setExecutionState(true, `Step ${i + 1}/${ordered.length} · ${node.data.label}`);
+    useWorkflowStore.getState().setEdgesAnimated(false);
+    useWorkflowStore
+      .getState()
+      .setExecutionState(false, `Completed in ${(result.totalMs / 1000).toFixed(2)}s`, result.totalMs);
+    await useWorkflowStore.getState().saveCurrentPipeline();
 
-    if (node.data.kind === 'scene_ingest') {
-      raster = await loadSceneRaster(scene);
-      map.setActiveSceneId(scene.id);
-    } else if (node.data.kind === 'clahe_enhance') {
-      const clip = Number(node.data.params.clipLimit ?? 2.0);
-      getLoadedSpectralUrl(raster, 'clahe', clip);
-      map.setClaheClipLimit(clip);
-    } else if (node.data.kind === 'ndvi_calc') {
-      const formula = String(node.data.params.formula ?? '(B8-B4)/(B8+B4)');
-      getLoadedSpectralUrl(raster, parseFormulaToMode(formula), 2.0);
-      map.setSpectralFormula(formula);
-    } else if (node.data.kind === 'yolov11_obb') {
-      workingFeatures = detectSpectralAnomaliesInRaster(scene, raster, sceneRois, 0.55);
-    } else if (node.data.kind === 'conf_area_filter') {
-      const minConf = Number(node.data.params.minConf ?? 0.65);
-      const minArea = Number(node.data.params.minArea ?? 10);
-      map.setConfidenceThreshold(minConf);
-      map.setAreaRange(minArea, map.areaMaxSqm);
-      workingFeatures = workingFeatures.filter((f) => f.confidence >= minConf && f.areaSqm >= minArea);
-    } else if (node.data.kind === 'nms_post') {
-      // Real Turf overlap deduplication
-      const kept: DetectionFeature[] = [];
-      for (const f of [...workingFeatures].sort((a, b) => b.confidence - a.confidence)) {
-        const overlaps = kept.some((k) => {
-          try {
-            return turf.booleanOverlap(turf.polygon(k.geometry.coordinates), turf.polygon(f.geometry.coordinates));
-          } catch {
-            return false;
-          }
-        });
-        if (!overlaps) kept.push(f);
-      }
-      workingFeatures = kept;
-    } else if (node.data.kind === 'visual_render') {
-      pushedToMap = true;
-      map.mergeDetectionsForScene(scene.id, 'webgl-spectral', workingFeatures);
-      map.upsertPipelineLayer({
-        id: 'layer-ai-detections',
-        name: String(node.data.params.layerName || 'Vector & Detection Overlay'),
-        type: 'vector-detections',
-        visible: true,
-        opacity: 88,
-        description: `Executed from "${wf.pipelineName}"`,
-        sourceNodeId: node.id,
-      });
-    } else if (node.data.kind === 'postgis_sink') {
-      await apiJson('/api/detections/batch', {
-        method: 'POST',
-        body: JSON.stringify({ sceneId: scene.id, source: 'webgl-spectral', features: workingFeatures }),
-      });
-    }
+    await apiJson('/api/jobs', {
+      method: 'POST',
+      body: JSON.stringify({
+        code: `DAG-${Date.now().toString().slice(-4)}`,
+        name: `Workflow · ${wf.pipelineName}`,
+        worker: 'WebGL2 + PostgreSQL',
+        modelOrTool: `${nodes.length} nodes`,
+        status: 'completed',
+        progress: 100,
+        detail: `${result.features.length} features (${result.totalMs} ms)`,
+      }),
+    }).catch(() => undefined);
 
-    const elapsed = Math.max(1, Math.round(performance.now() - stepT0));
-    useWorkflowStore.getState().setNodeStatus(node.id, 'completed', elapsed);
+    conn.setExecutorStatus('ready');
+    await loadWorkspaceFromServer();
+    conn.showToast(
+      result.pushedToMap
+        ? `Pipeline completed in ${result.totalMs} ms — ${result.features.length} features pushed to Map.`
+        : `Pipeline completed in ${result.totalMs} ms (${result.features.length} features).`,
+      'success'
+    );
+  } catch (err) {
+    useWorkflowStore.getState().setEdgesAnimated(false);
+    useWorkflowStore.getState().setExecutionState(false, 'Execution error');
+    conn.setExecutorStatus('ready');
+    conn.showToast(err instanceof Error ? err.message : 'DAG execution failed.', 'error');
   }
-
-  const totalMs = Math.round(performance.now() - tStart);
-  useWorkflowStore.getState().setEdgesAnimated(false);
-  useWorkflowStore.getState().setExecutionState(false, `Completed in ${(totalMs / 1000).toFixed(2)}s`, totalMs);
-  await useWorkflowStore.getState().saveCurrentPipeline();
-
-  await apiJson('/api/jobs', {
-    method: 'POST',
-    body: JSON.stringify({
-      code: `DAG-${Date.now().toString().slice(-4)}`,
-      name: `Workflow · ${wf.pipelineName}`,
-      worker: 'WebGL2 + PostgreSQL',
-      modelOrTool: `${ordered.length} nodes`,
-      status: 'completed',
-      progress: 100,
-      detail: `${workingFeatures.length} features (${totalMs} ms)`,
-    }),
-  }).catch(() => undefined);
-
-  conn.setExecutorStatus('ready');
-  await loadWorkspaceFromServer();
-  conn.showToast(
-    pushedToMap
-      ? `Pipeline completed in ${totalMs} ms — ${workingFeatures.length} features pushed to Map.`
-      : `Pipeline completed in ${totalMs} ms.`,
-    'success'
-  );
 }
 
 /**

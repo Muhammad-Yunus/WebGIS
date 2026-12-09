@@ -40,6 +40,18 @@
   <img src="docs/interactive-map.png" alt="Web GIS Interactive Map Workspace" width="100%" />
 </p>
 
+### Map Viewer — WebGL2 NDVI Processing & Split-Screen Compare Slide
+
+<p align="center">
+  <img src="docs/map-ndvi-swipe.jpg" alt="Map Viewer RGB vs NDVI WebGL2 Swipe Compare" width="100%" />
+</p>
+
+### Workflow Studio — Node-Based Spectral & GeoAI Pipeline
+
+<p align="center">
+  <img src="docs/workflow-studio.jpg" alt="Workflow Studio Node-Based Pipeline" width="100%" />
+</p>
+
 ### Public GIS Data Sources (STAC & OpenAerialMap COG ROI Crop)
 
 <p align="center">
@@ -54,6 +66,8 @@
 web-gis/
 ├── docs/                                # Documentation assets & application screenshots
 │   ├── interactive-map.png              # Interactive Map & ROI workspace screenshot
+│   ├── map-ndvi-swipe.jpg               # Map Viewer RGB vs NDVI WebGL2 compare slide screenshot
+│   ├── workflow-studio.jpg              # Workflow Studio node-based DAG pipeline screenshot
 │   └── gis-data-sources.png             # STAC & OpenAerialMap COG ROI Crop modal screenshot
 ├── server/                              # Express API, Auth, DB, RustFS S3 & COG Crop engine
 │   ├── auth.ts                          # scrypt password hashing & HMAC-SHA256 bearer sessions

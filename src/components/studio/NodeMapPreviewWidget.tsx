@@ -12,6 +12,7 @@ import {
   X,
 } from 'lucide-react';
 import {
+  buildSpectralMaskLayer,
   getCachedSceneRaster,
   getLoadedSpectralUrl,
   loadSceneRaster,
@@ -132,11 +133,15 @@ export const NodeMapPreviewWidget: React.FC = () => {
       return { imgUrl: url, showVectors: false, showRoi: false, caption: `Band Isolate · ${band}` };
     }
     if (k === 'sam2_seg') {
+      const thresh = Number(selectedNode.data.params.maskThreshold ?? 0.24);
+      const maskDataUrl = previewOverlayOn
+        ? buildSpectralMaskLayer(raster.rgbCanvas, raster.nirCanvas, thresh).dataUrl
+        : raster.rgbUrl;
       return {
-        imgUrl: previewOverlayOn ? raster.samMaskUrl : raster.rgbUrl,
+        imgUrl: maskDataUrl,
         showVectors: false,
         showRoi: true,
-        caption: `Spectral Land/Water Mask`,
+        caption: `Spectral Land/Water Mask (t=${thresh.toFixed(2)})`,
       };
     }
     return {
@@ -166,10 +171,15 @@ export const NodeMapPreviewWidget: React.FC = () => {
     return sceneDet.filter((f) => f.confidence >= minConf && f.areaSqm >= minArea);
   }, [scene, detections, previewInfo.showVectors, previewOverlayOn, selectedNode, nodes]);
 
-  const activeRoi = useMemo(
-    () => rois.find((r) => r.sceneId === scene?.id && r.visible) ?? rois.find((r) => r.sceneId === scene?.id),
-    [rois, scene]
-  );
+  const activeRoi = useMemo(() => {
+    const clipNode = nodes.find((n) => n.data.kind === 'aoi_clip');
+    const clipRoiId = String(clipNode?.data.params.roiId || '');
+    if (clipRoiId) {
+      const byId = rois.find((r) => r.sceneId === scene?.id && r.id === clipRoiId);
+      if (byId) return byId;
+    }
+    return rois.find((r) => r.sceneId === scene?.id && r.visible) ?? rois.find((r) => r.sceneId === scene?.id);
+  }, [rois, scene, nodes]);
 
   if (!previewOpen) {
     return (
